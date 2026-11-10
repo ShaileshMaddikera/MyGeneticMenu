@@ -1,0 +1,9 @@
+# Secrets: never commit these
+.env
+.env.*
+!.env.example
+
+# Dependencies (npm install recreates them)
+node_modules/
+
+.DS_Store
