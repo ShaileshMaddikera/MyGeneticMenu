@@ -120,8 +120,9 @@ const interpretationMap = {
  */
 function generateReport(snps) {
   const interpretedTraits = [];
-  for (const [gene, variant] of Object.entries(snps)) {
-    if (interpretationMap[gene] && interpretationMap[gene][variant]) {
+  for (const [gene, variant] of Object.entries(snps || {})) {
+    // Own keys only: a variant like "constructor" must not match Object built-ins.
+    if (Object.hasOwn(interpretationMap, gene) && Object.hasOwn(interpretationMap[gene], variant)) {
       interpretedTraits.push(interpretationMap[gene][variant]);
     }
   }
