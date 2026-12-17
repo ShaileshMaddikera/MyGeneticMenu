@@ -18,10 +18,13 @@ const Home = ({ onAddItem, mealItems, onRemoveItem, undo, redo, canUndo, canRedo
     const handleAnalysis = async (results) => {
         setAnalysisResult(results);
         if (results && Object.keys(results).length > 0) {
-            setHighlights(await getGeneticHighlights(results));
+            // Ask for both at once; the recipe no longer waits for highlights.
             setIsRecipeLoading(true);
-            setRecipe(await getRecipeOfTheDay(results));
-            setIsRecipeLoading(false);
+            const highlightsRequest = getGeneticHighlights(results).then(setHighlights);
+            const recipeRequest = getRecipeOfTheDay(results)
+                .then(setRecipe)
+                .finally(() => setIsRecipeLoading(false));
+            await Promise.all([highlightsRequest, recipeRequest]);
         } else {
             setHighlights(null);
             setRecipe('');

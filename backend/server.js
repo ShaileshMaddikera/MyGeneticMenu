@@ -7,6 +7,12 @@ const db = require('./mockDatabase.json');
 const { generateReport } = require('./interpretationEngine');
 const { getModelName, getAllowedOrigins } = require('./lib/config');
 const { parseModelJson } = require('./lib/parseModelJson');
+const { checkAnalysisResult, checkMealItems, checkImage, buildTraitSummary } = require('./lib/requestChecks');
+const { createResponseCache, localDay } = require('./lib/responseCache');
+
+// Highlights and the recipe of the day depend only on the genetic summary,
+// so the same summary reuses the earlier answer instead of a new Gemini call.
+const aiCache = createResponseCache();
 
 const app = express();
 const PORT = process.env.PORT || 5001;
@@ -34,10 +40,11 @@ function fileToGenerativePart(base64, mimeType) {
 
 app.post('/api/analyze', async (req, res) => {
     // The request body now contains image (base64) and mimeType
-    const { image, mimeType } = req.body; 
+    const { image, mimeType } = req.body || {};
 
-    if (!image || !mimeType) {
-        return res.status(400).json({ error: 'Image data and MIME type are required.' });
+    const imageCheck = checkImage(image, mimeType);
+    if (!imageCheck.ok) {
+        return res.status(400).json({ error: imageCheck.error });
     }
 
     try {
@@ -83,10 +90,12 @@ Respond only with the single, minified JSON object and nothing else.`;
 });
 
 app.post('/api/recommendations', async (req, res) => {
-    const { mealItems, analysisResult } = req.body;
+    const { mealItems, analysisResult } = req.body || {};
 
-    if (!mealItems || !analysisResult || mealItems.length === 0 || Object.keys(analysisResult).length === 0) {
-        return res.status(400).json({ error: 'Meal items and analysis results are required.' });
+    const itemsCheck = checkMealItems(mealItems);
+    const traitsCheck = checkAnalysisResult(analysisResult);
+    if (!itemsCheck.ok || !traitsCheck.ok) {
+        return res.status(400).json({ error: (itemsCheck.ok ? traitsCheck : itemsCheck).error });
     }
 
     try {
@@ -129,17 +138,15 @@ app.post('/api/recommendations', async (req, res) => {
 });
 
 app.post('/api/highlights', async (req, res) => {
-    const { analysisResult } = req.body;
+    const { analysisResult } = req.body || {};
 
-    if (!analysisResult || Object.keys(analysisResult).length === 0) {
-        return res.status(400).json({ error: 'Analysis results are required.' });
+    const traitsCheck = checkAnalysisResult(analysisResult);
+    if (!traitsCheck.ok) {
+        return res.status(400).json({ error: traitsCheck.error });
     }
 
     try {
-        let traitSummary = '';
-        for (const [nutrient, snpResults] of Object.entries(analysisResult)) {
-            traitSummary += `- ${nutrient}: ${snpResults.map(s => s.meaning).join(', ')}\n`;
-        }
+        const traitSummary = buildTraitSummary(analysisResult);
 
         const prompt = `Based on the following genetic analysis summary, identify a list of "Hero Foods" and "Foods to Watch".
 
@@ -155,19 +162,23 @@ app.post('/api/highlights', async (req, res) => {
         **Example JSON Output:**
         {"heroFoods":[{"name":"Salmon","reason":"Provides Omega-3s, which are beneficial for your cardiovascular health profile."},{"name":"Spinach","reason":"A great source of Folate (Vitamin B9) to support your MTHFR pathway."}],"foodsToWatch":[{"name":"Sugary Drinks","reason":"Your genes indicate a higher sensitivity to sugar, impacting blood glucose levels."},{"name":"Processed Meats","reason":"High in sodium, which you may be sensitive to according to your blood pressure predisposition."}]}`;
         
-        const result = await model.generateContent(prompt);
-        const response = await result.response;
-        const textResponse = response.text();
-
-        console.log('Gemini Highlights Result:', textResponse);
-
+        let highlightsData;
         try {
-            const highlightsData = parseModelJson(textResponse);
-            res.json(highlightsData);
+            ({ value: highlightsData } = await aiCache.getOrCompute(
+                aiCache.keyFor('highlights', MODEL_NAME, traitSummary),
+                async () => {
+                    const result = await model.generateContent(prompt);
+                    const textResponse = (await result.response).text();
+                    console.log('Gemini Highlights Result:', textResponse);
+                    return parseModelJson(textResponse); // throws, so a bad answer isn't cached
+                },
+            ));
         } catch (parseError) {
+            if (!(parseError instanceof SyntaxError)) throw parseError;
             console.error('Error parsing Gemini JSON for highlights:', parseError);
-            res.status(500).json({ error: 'Could not parse highlights data.' });
+            return res.status(500).json({ error: 'Could not parse highlights data.' });
         }
+        res.json(highlightsData);
 
     } catch (error) {
         console.error('Gemini API Error (Highlights):', error);
@@ -176,17 +187,15 @@ app.post('/api/highlights', async (req, res) => {
 });
 
 app.post('/api/recipe-of-the-day', async (req, res) => {
-    const { analysisResult } = req.body;
+    const { analysisResult } = req.body || {};
 
-    if (!analysisResult || Object.keys(analysisResult).length === 0) {
-        return res.status(400).json({ error: 'Analysis results are required.' });
+    const traitsCheck = checkAnalysisResult(analysisResult);
+    if (!traitsCheck.ok) {
+        return res.status(400).json({ error: traitsCheck.error });
     }
 
     try {
-        let traitSummary = '';
-        for (const [nutrient, snpResults] of Object.entries(analysisResult)) {
-            traitSummary += `- ${nutrient}: ${snpResults.map(s => s.meaning).join(', ')}\n`;
-        }
+        const traitSummary = buildTraitSummary(analysisResult);
 
         const prompt = `You are a creative chef and personalized nutritionist. Based on the following genetic analysis summary, create a single, unique "Recipe of the Day" that is healthy and appealing for this user.
 
@@ -202,11 +211,16 @@ app.post('/api/recipe-of-the-day', async (req, res) => {
         6.  Include a section for "Instructions" with a numbered list.
         7.  The tone should be encouraging, simple, and inspiring. Do not include any other text or introductions.`;
 
-        const result = await model.generateContent(prompt);
-        const response = await result.response;
-        const recipe = response.text();
-
-        console.log('Gemini Recipe of the Day:', recipe);
+        // Keyed by day too: the same person gets one recipe per day, and a new one tomorrow.
+        const { value: recipe } = await aiCache.getOrCompute(
+            aiCache.keyFor('recipe', localDay(), MODEL_NAME, traitSummary),
+            async () => {
+                const result = await model.generateContent(prompt);
+                const text = (await result.response).text();
+                console.log('Gemini Recipe of the Day:', text);
+                return text;
+            },
+        );
         res.json({ recipe });
 
     } catch (error) {
