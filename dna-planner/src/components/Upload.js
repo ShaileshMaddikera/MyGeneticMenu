@@ -1,15 +1,27 @@
 import React, { useState } from 'react';
 import nutrientData from '../NutrientValue.json';
+import { analyzeGenome, parseGenome, wantedSnps } from '../lib/genome';
 import './Upload.css';
 
+// Only these markers are kept from the ~600k rows of a raw DNA file.
+const WANTED = wantedSnps(nutrientData);
+
+const FORMAT_NAMES = {
+  '23andme': '23andMe',
+  ancestrydna: 'AncestryDNA',
+  myheritage: 'MyHeritage',
+};
+
 const Upload = ({ onAnalysisComplete }) => {
-  const [genomeData, setGenomeData] = useState(null);
+  const [parsed, setParsed] = useState(null);
   const [fileName, setFileName] = useState('');
+  const [error, setError] = useState('');
 
   const handleFileChange = (e) => {
     const file = e.target.files[0];
+    setParsed(null);
+    setError('');
     if (!file) {
-      setGenomeData(null);
       setFileName('');
       return;
     }
@@ -17,101 +29,33 @@ const Upload = ({ onAnalysisComplete }) => {
     setFileName(file.name);
     const reader = new FileReader();
     reader.onload = (event) => {
-      const content = event.target.result;
-      setGenomeData(content);
+      // Parse once on load and keep only the markers we use, rather than
+      // holding the whole multi-megabyte file in React state.
+      const result = parseGenome(event.target.result, WANTED);
+      if (result.rows === 0) {
+        setError("This doesn't look like a raw DNA file. Try the .txt or .csv export from 23andMe, AncestryDNA or MyHeritage.");
+        return;
+      }
+      setParsed(result);
     };
+    reader.onerror = () => setError('Could not read that file.');
     reader.readAsText(file);
   };
 
   const performAnalysis = () => {
-    if (!genomeData || !nutrientData) return;
-
-    const userSnps = {};
-    const lines = genomeData.split('\n');
-    lines.forEach(line => {
-      if (line.startsWith('#') || line.trim() === '') return;
-      const [rsid, , , genotype] = line.split('\t');
-      if (rsid && genotype) {
-        userSnps[rsid.trim()] = genotype.trim();
-      }
-    });
-
-    const flipAllele = (allele) => {
-        switch (allele) {
-            case 'A': return 'T';
-            case 'T': return 'A';
-            case 'C': return 'G';
-            case 'G': return 'C';
-            default: return allele;
-        }
-    };
-
-    const normalizeGenotype = (genotype) => {
-        if(!genotype) return "";
-        return genotype.split('').sort().join('');
-    };
-
-    const findMatch = (userGenotype, snpGenotypes) => {
-        const normalizedUserGeno = normalizeGenotype(userGenotype);
-
-        // Direct match
-        for (const geno in snpGenotypes) {
-            if (normalizeGenotype(geno) === normalizedUserGeno) {
-                return geno;
-            }
-        }
-
-        // Flipped match
-        const flippedUserGeno = normalizeGenotype(
-            userGenotype.split('').map(flipAllele).join('')
-        );
-        for (const geno in snpGenotypes) {
-            if (normalizeGenotype(geno) === flippedUserGeno) {
-                return geno;
-            }
-        }
-
-        return null;
-    };
-
-    const results = {};
-    const processCategory = (category, categoryName) => {
-        if (!category) return;
-        category.forEach(item => {
-            const snpId = item.snp;
-            if (userSnps[snpId]) {
-                const userGenotype = userSnps[snpId];
-                const matchedGeno = findMatch(userGenotype, item.genotypes);
-
-                if (matchedGeno) {
-                    const meaning = item.genotypes[matchedGeno];
-                    const key = item[categoryName.slice(0, -1)] || item.nutrient || item.trait;
-                    if (!results[key]) {
-                        results[key] = [];
-                    }
-                    results[key].push({
-                        snp: snpId,
-                        genotype: userGenotype,
-                        meaning: meaning
-                    });
-                }
-            }
-        });
-    };
-
-    processCategory(nutrientData.Nutrients, 'Nutrients');
-    processCategory(nutrientData.Conditions, 'Conditions');
-    processCategory(nutrientData.Traits, 'Traits');
-
+    if (!parsed) return;
+    const results = analyzeGenome(parsed.snps, nutrientData);
     if (onAnalysisComplete) {
       onAnalysisComplete(results);
     }
   };
 
+  const found = parsed ? Object.keys(parsed.snps).length : 0;
+
   return (
     <div className="card-custom">
       <h5 className="card-custom-title">Upload DNA & Analyze</h5>
-      <p className="card-custom-text">Upload your genome file (e.g., from 23andMe) to see your personalized traits.</p>
+      <p className="card-custom-text">Upload your raw DNA file (23andMe, AncestryDNA or MyHeritage) to see your personalized traits.</p>
       <div className="upload-container">
         <label htmlFor="dna-upload" className="upload-label">
           {fileName ? `Selected: ${fileName}` : 'Choose a file...'}
@@ -119,7 +63,7 @@ const Upload = ({ onAnalysisComplete }) => {
         <input
           type="file"
           className="upload-input"
-          accept=".txt"
+          accept=".txt,.csv"
           onChange={handleFileChange}
           id="dna-upload"
         />
@@ -127,11 +71,17 @@ const Upload = ({ onAnalysisComplete }) => {
           className="btn-custom-primary"
           type="button"
           onClick={performAnalysis}
-          disabled={!genomeData}
+          disabled={!parsed}
         >
           Analyze
         </button>
       </div>
+      {error && <p className="card-custom-text" role="alert">{error}</p>}
+      {parsed && (
+        <p className="card-custom-text">
+          {FORMAT_NAMES[parsed.format] ?? 'Raw DNA'} file: found {found} of the {WANTED.size} markers we check.
+        </p>
+      )}
     </div>
   );
 };
