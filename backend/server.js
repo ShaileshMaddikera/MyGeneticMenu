@@ -5,17 +5,22 @@ require('dotenv').config();
 
 const db = require('./mockDatabase.json');
 const { generateReport } = require('./interpretationEngine');
+const { getModelName, getAllowedOrigins } = require('./lib/config');
+const { parseModelJson } = require('./lib/parseModelJson');
 
 const app = express();
 const PORT = process.env.PORT || 5001;
 
 // Middleware
-app.use(cors()); // Allows your React app (from a different port) to talk to this server
+// Only the React app's origin(s) may call this API from a browser.
+// Set CORS_ORIGINS in .env (comma-separated) when the frontend runs elsewhere.
+app.use(cors({ origin: getAllowedOrigins() }));
 app.use(express.json({ limit: '10mb' })); // Increase the limit to handle base64 images
 
 // --- Google Gemini API ---
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-const model = genAI.getGenerativeModel({ model: "gemini-2.5-pro-preview-06-05" });
+const MODEL_NAME = getModelName();
+const model = genAI.getGenerativeModel({ model: MODEL_NAME });
 
 // Converts a base64 string to a GoogleGenerativeAI.Part object.
 function fileToGenerativePart(base64, mimeType) {
@@ -63,9 +68,7 @@ Respond only with the single, minified JSON object and nothing else.`;
         console.log('Gemini API Result:', textResponse);
 
         try {
-            // The response might have markdown backticks, remove them
-            const cleanedJson = textResponse.replace(/```json/g, '').replace(/```/g, '').trim();
-            const foodData = JSON.parse(cleanedJson);
+            const foodData = parseModelJson(textResponse);
             res.json(foodData);
         } catch (parseError) {
             console.error('Error parsing Gemini JSON response:', parseError);
@@ -159,8 +162,7 @@ app.post('/api/highlights', async (req, res) => {
         console.log('Gemini Highlights Result:', textResponse);
 
         try {
-            const cleanedJson = textResponse.replace(/```json/g, '').replace(/```/g, '').trim();
-            const highlightsData = JSON.parse(cleanedJson);
+            const highlightsData = parseModelJson(textResponse);
             res.json(highlightsData);
         } catch (parseError) {
             console.error('Error parsing Gemini JSON for highlights:', parseError);
@@ -220,7 +222,8 @@ app.post('/api/recipe-of-the-day', async (req, res) => {
 // @access  Public
 app.get('/api/report/:id', (req, res) => {
   const { id } = req.params;
-  const userData = db[id];
+  // Own keys only, so ids like "constructor" don't resolve to Object built-ins.
+  const userData = Object.hasOwn(db, id) ? db[id] : undefined;
 
   if (!userData) {
     return res.status(404).json({ msg: 'Report ID not found. Please check the ID and try again.' });
@@ -242,5 +245,5 @@ app.get('/api/report/:id', (req, res) => {
 
 // Start the server
 app.listen(PORT, () => {
-  console.log(`Backend server running on http://localhost:${PORT}`);
+  console.log(`Backend server running on http://localhost:${PORT} (model: ${MODEL_NAME})`);
 });
